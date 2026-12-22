@@ -1,0 +1,43 @@
+{
+  "name": "prowider",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "db:generate": "drizzle-kit generate --name initial",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "db:seed": "tsx src/db/seed.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:browser": "tsx tests/browser/smoke.ts"
+  },
+  "dependencies": {
+    "@next/env": "16.5.3",
+    "drizzle-orm": "^0.45.4",
+    "next": "16.5.3",
+    "pg": "^8.16.3",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "zod": "^4.3.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.0",
+    "@types/node": "^24",
+    "@types/pg": "^8",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "drizzle-kit": "^0.31",
+    "eslint": "^9",
+    "eslint-config-next": "16.5.3",
+    "playwright": "^1.59",
+    "tailwindcss": "^4.1",
+    "tsx": "^4.20",
+    "typescript": "^5.9",
+    "vitest": "^4"
+  }
+}
