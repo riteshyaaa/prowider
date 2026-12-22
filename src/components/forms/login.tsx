@@ -1,10 +1,30 @@
 "use client";
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { post, shownError } from "@/lib/client-api";
 
 export function LoginForm({ next }: { next: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [visible, setVisible] = useState(false);
+  const passwordInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    function fillFromLink() {
+      const url = new URL(window.location.href);
+      const password = new URLSearchParams(url.hash.slice(1)).get("evaluator-password");
+      if (password === null) return;
+
+      url.hash = "";
+      window.history.replaceState(window.history.state, "", url);
+      if (passwordInput.current && password.length > 0 && password.length <= 256) {
+        passwordInput.current.value = password;
+      }
+    }
+    fillFromLink();
+    window.addEventListener("hashchange", fillFromLink);
+    return () => window.removeEventListener("hashchange", fillFromLink);
+  }, []);
+
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
@@ -18,7 +38,15 @@ export function LoginForm({ next }: { next: string }) {
     <h1 className="text-3xl">Evaluator sign-in</h1>
     <p className="muted">Enter the shared password to access the dashboard and test tools.</p>
     <form onSubmit={signIn} className="grid gap-4">
-      <label className="field">Evaluator password<input className="control" name="password" type="password" autoComplete="current-password" required maxLength={256} /></label>
+      <div className="grid gap-2">
+        <label className="field">Evaluator password
+          <input ref={passwordInput} className="control" name="password" type={visible ? "text" : "password"}
+            autoComplete="current-password" required maxLength={256} />
+        </label>
+        <button className="justify-self-start text-sm font-semibold underline" type="button" onClick={() => setVisible(!visible)}>
+          {visible ? "Hide password" : "Show password"}
+        </button>
+      </div>
       {error && <p className="notice error" role="alert">{error}</p>}
       <button className="button primary" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
     </form>

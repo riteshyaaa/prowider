@@ -73,7 +73,14 @@ async function main() {
         assert.match(dashboard.url(), /\/login/);
         assert.equal((await context.request.get(origin + "/api/dashboard")).status(), 401);
         assert.equal((await context.request.get(origin + "/api/test-tools/state")).status(), 401);
-        await dashboard.getByLabel("Evaluator password").fill(password);
+        await dashboard.goto(dashboard.url() + "#evaluator-password=" + encodeURIComponent(password));
+        await dashboard.waitForURL((url) => url.pathname === "/login" && url.hash === "");
+        const passwordInput = dashboard.getByLabel("Evaluator password");
+        assert.equal(await passwordInput.inputValue(), password);
+        assert.equal(await passwordInput.getAttribute("type"), "password");
+        await dashboard.getByRole("button", { name: "Show password" }).click();
+        assert.equal(await passwordInput.getAttribute("type"), "text");
+        await dashboard.getByRole("button", { name: "Hide password" }).click();
         await dashboard.getByRole("button", { name: "Sign in", exact: true }).click();
         await dashboard.waitForURL("**/dashboard");
         await visible(dashboard, "No received leads match these filters.");
