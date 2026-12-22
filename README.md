@@ -1,6 +1,12 @@
 # Prowider
 
-Prowider is a lead generation and allocation system for the Book My Packers full-stack assessment. Customers submit enquiries, eligible providers receive leads, and evaluators use a shared dashboard and testing panel to inspect and exercise the workflow.
+Prowider distributes customer enquiries to eligible service providers. It was built for the Book My Packers full-stack assessment.
+
+| Page | Purpose |
+| --- | --- |
+| `/request-service` | Submit a customer enquiry |
+| `/dashboard` | Review assignments and provider quotas |
+| `/test-tools` | Simulate payments, generate test enquiries, and retry failed work |
 
 ## Local setup
 
@@ -15,19 +21,21 @@ npm run db:seed
 npm run dev
 ```
 
-Open `http://localhost:3000`. On Windows with PostgreSQL command-line tools on PATH, `./scripts/bootstrap-local.ps1` creates an independent loopback-only PostgreSQL cluster on port 55432, creates three dedicated local databases, and writes a local environment file with generated secrets if one does not already exist. Run the same migration and seed commands afterward. The bootstrap uses local trust authentication for its isolated demo cluster.
+Open `http://localhost:3000`. On Windows, with PostgreSQL tools on PATH, you can run `./scripts/bootstrap-local.ps1` before migrating. It creates an isolated local PostgreSQL cluster on port 55432 and generates `.env.local` if needed.
+
+### Environment variables
 
 | Variable | Purpose |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL connection string for the application and default CLI operations |
 | `TEST_DATABASE_URL` | Dedicated integration database. Its name must end in `_test` and differ from the application database name |
-| `ADMIN_PASSWORD` | Shared evaluator password. Send it privately to reviewers |
+| `ADMIN_PASSWORD` | Password for evaluator sign-in |
 | `SESSION_SECRET` | Independent random secret, at least 32 bytes |
 | `WEBHOOK_SECRET` | Independent random webhook secret, at least 32 bytes |
-| `APP_ORIGIN` | Canonical origin for browser mutations and the webhook simulator. Set it on the deployed project to the public URL, including `https://` |
+| `APP_ORIGIN` | Canonical origin for browser mutations and the webhook simulator |
 | `BROWSER_TEST_DATABASE_URL` | Optional browser-test URL. The runner accepts only loopback and the exact database name `prowider_browser_test` |
 
-Generate each secret independently with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Keep credentials in local environment files or Vercel Environment Variables.
+Generate each secret independently with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Keep credentials in environment variables.
 
 `npm run db:migrate` applies committed Drizzle SQL migrations. `npm run db:seed` inserts Services 1–3, Providers 1–8, their coverage, rotation state, initial quota periods, and the coordination row. It preserves existing provider state, historical quotas, and rotation cursors. Run it explicitly after migrations. The app does not migrate or seed at startup.
 
@@ -84,15 +92,13 @@ erDiagram
 | 2 | 5 | 6, 7, 8 | 2 |
 | 3 | 1, 4 | 2, 3, 5, 6, 7, 8 | 1 |
 
-The transaction takes `SELECT ... FOR UPDATE` on the persistent `allocation` coordination row before creating or retrying a lead. It checks membership, activity and shared provider capacity, then scans the optional pool from the persisted cursor. A successful allocation advances the cursor to the position after the last selection. Ineligible entries are skipped and a pending allocation leaves the cursor unchanged.
+Allocation locks the PostgreSQL coordination row, checks provider eligibility and capacity, and selects optional providers using a persisted round-robin cursor. A successful transaction creates three distinct assignments, charges quotas, creates notification jobs, and advances the cursor. If capacity is insufficient, the enquiry stays pending with zero assignments and the cursor stays in place.
 
-Successful allocations insert exactly three distinct assignments, guard each quota increment against its limit, create three outbox jobs, and update the cursor and lead status in one transaction. An unavailable required provider or too few eligible optional providers leaves the enquiry pending with zero assignments. Rollback removes every effect of an unexpected failure. Only PostgreSQL serialization failures and deadlocks are retried, at most three attempts. Retries lock and recheck the lead so an existing assignment stays intact.
+The same lock serializes allocation, provider changes, and payment renewals. This protects quotas shared across services and bounds write throughput by the duration of the critical transaction. Serialization failures and deadlocks are retried up to three attempts.
 
-The global lock also coordinates provider state changes and payment renewals. It keeps concurrency logic auditable for eight providers, including providers shared across services. It serializes unrelated writes as well, so throughput is bounded by the duration of critical transactions. Polling and outbox transactions use independent reads and job row locks. Critical transactions have no network calls.
+PostgreSQL prevents duplicate enquiries for the same normalized mobile number and service. A separate unique index covers enquiries without a service. Those enquiries stay pending with `SERVICE_REQUIRED` until an evaluator selects a service.
 
-A mobile number is normalized to ten digits and stored as text. A database unique constraint covers mobile/service pairs, with a partial unique index for service-less enquiries. Service-less enquiries remain `PENDING` with `SERVICE_REQUIRED`; an evaluator can select a service while retrying that lead. The database protects duplicate creation even if requests arrive concurrently or bypass client validation. Unique assignment and outbox keys, foreign keys, quota checks, and transaction atomicity keep related records consistent under concurrent writes.
-
-A paid month is a UTC timestamp interval, inclusive at its start and exclusive at its end. Its end is one UTC calendar month after the start, with PostgreSQL's calendar month-end handling. Seeds create a one-time initial period with 10 leads per provider and no paid subscription. Coverage expires when the period ends. A successful new payment closes any current period at the payment boundary and immediately starts a new quota of 10, even for an early renewal. This allows two genuinely different paid periods within a calendar month. It retains previous quota usage and assignments. A PostgreSQL exclusion constraint prevents overlapping periods per provider. Quotas are shared across all services a provider supports. Pending allocations are retried by the evaluator when capacity returns.
+Each provider starts with 10 leads of capacity, shared across its services. A successful new payment starts a fresh UTC calendar-month quota period and closes any active period. Previous usage and assignments stay in history. PostgreSQL prevents overlapping quota periods for the same provider.
 
 ## API
 
@@ -119,9 +125,9 @@ The shared session is signed and expires after eight hours. Its cookie is HTTP-o
 
 ## Payments and delivery
 
-The webhook verifies the hexadecimal HMAC-SHA256 signature over the exact HTTP body using constant-time comparison before JSON parsing. The provider comes from the locked payment row. Valid events are recorded with unique external IDs. An identical event returns `DUPLICATE_EVENT`, an ID reused with different payment data returns 409, and a new event for a finalized payment is recorded as ignored and returns `PAYMENT_FINALIZED`. The first terminal result wins, including for a payment that failed. Failed payments preserve subscription and quota state. Payment creation reuses an existing pending payment for that provider. Starting a new payment after a terminal result is an intentional new payment.
+The webhook verifies an HMAC-SHA256 signature over the raw request body before parsing it. A repeated event returns `DUPLICATE_EVENT`. Reusing an event ID with different payment data returns HTTP 409. A new event for an already finalized payment returns `PAYMENT_FINALIZED`. A failed payment preserves the existing quota.
 
-Each assignment has a unique outbox job persisted in its allocation transaction. Delivery is simulated after commit. A job uses its own row lock with `SKIP LOCKED` and records attempts and the latest error. Retrying a failed job updates only that job. If the application exits after commit and before delivery, the pending job is available in the evaluator recovery panel. The simulator performs no external delivery. Actual email would need a delivery worker and provider-side idempotency to handle delivery followed by a database failure.
+Every assignment creates one outbox job in the same transaction. The simulator runs after commit. Each job tracks delivery attempts and the latest error. Retries claim the job with `SKIP LOCKED` and update only the job.
 
 ## Verification
 
@@ -142,25 +148,3 @@ Integration tests reset only the verified, dedicated `_test` database. The brows
 - Eight concurrent copies of a successful webhook produced one processed event and seven idempotent replies. Missing, malformed and incorrect signatures were rejected, and later events preserved the payment's terminal state.
 - Type checking, ESLint and the Next.js production build passed.
 - A Playwright Chromium run against the production build passed two-tab polling, filter and pagination persistence, auth, payment simulations, recovery, and mobile layout. The 20-request browser batch overlapped all 20 requests and returned six allocations and 14 pending enquiries after earlier test actions had consumed quota. The SQL invariant check returned zero rows.
-
-## Deploy to Vercel with Neon
-
-The assessment Neon database has been migrated and seeded. Vercel deployment and live verification are pending.
-
-1. For a fresh database, create a Neon project and database in a region close to the Vercel runtime. In the Neon Connect panel, copy the **direct** connection string into an ignored local file named `.env.neon` as `DATABASE_URL=...`. Use the database owner for the migration, which creates the `btree_gist` extension. Set `sslmode=verify-full` on both direct and pooled URLs to verify Neon's TLS certificate and hostname. The PostgreSQL driver requests channel binding when the server offers it. [Neon connection guide](https://neon.com/docs/connect/choose-connection) · [Neon TLS guide](https://neon.com/docs/connect/connect-securely)
-2. Run `npm run db:migrate -- --env-file=.env.neon` followed by `npm run db:seed -- --env-file=.env.neon`. The explicit file selects the target without replacing your local development connection.
-3. Import the GitHub repository into Vercel as a Next.js project. In Production Environment Variables, set `DATABASE_URL` to the Neon **pooled** connection string (hostname contains `-pooler`), set your evaluator password and two independent secrets, and set `APP_ORIGIN` to the public HTTPS origin evaluators will use. Deploy the main branch. Use separate credentials and databases if you enable preview deployments. [Vercel Git deployments](https://vercel.com/docs/git) · [Vercel environment variables](https://vercel.com/docs/environment-variables) · [Neon pooling guide](https://neon.com/docs/connect/connection-pooling)
-4. Check `/api/health` and confirm it returns `data.database: "ok"`. Sign in at the configured HTTPS origin, confirm the Secure cookie, and complete the walkthrough below using synthetic data. If Vercel Deployment Protection interposes authentication on the webhook, use an evaluator-accessible production alias or configure production access before running the simulator.
-5. Share the verified live URL and GitHub access with the evaluator. Send the evaluator password privately.
-
-## Five-minute evaluator walkthrough
-
-1. Sign in to **Provider Dashboard** and leave it open. Open **Request Service** in a second tab. Submit a synthetic Service 1 enquiry. Watch Provider 1 receive it and its quota update at the next poll. Repeat with the same details to see duplicate rejection.
-2. In **Test Tools**, run **Test same mobile with different service**, then **Generate 20 simultaneous leads**. Compare allocated and pending counts and inspect the provider quotas.
-3. Select Provider 1, create a pending payment, and test an invalid signature. Simulate success, replay the identical event, and send a second event for the paid payment. Inspect the recorded events and verify the quota resets only once. Create another payment and simulate failure.
-4. Retry pending enquiries after restoring capacity. To see the notification retry path with available capacity, choose Service 2 and simulate notification failure. If Provider 5 has no quota, renew it first. Retry an individual job or the batch and inspect the actual response.
-5. Sign out and open the provider dashboard and testing panel again to confirm they require authentication.
-
-## Assessment scope and limitations
-
-This is an assessment application with a shared evaluator identity, simulated payment callbacks and simulated email. The test tools write real records and change quota or provider state, so use synthetic inputs and a dedicated demo database. The evaluator sees recent operational history and can retry up to 20 jobs or pending leads per action. A future multi-tenant deployment would need individual provider identities, stronger abuse controls, automated outbox delivery, and more granular transaction coordination.
